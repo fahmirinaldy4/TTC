@@ -1470,13 +1470,13 @@
                 try { return new URL(rel, baseUrl).toString(); } catch (e) { return rel; }
             },
             parseVariants: function(masterText, masterUrl) {
-                const lines = String(masterText || '').split(/\r?\n/);
+                const lines = String(masterText || '').split(String.fromCharCode(10)).map(function(s) { return s.replace(String.fromCharCode(13), ''); });
                 const variants = [];
                 for (let i = 0; i < lines.length; i++) {
                     const ln = lines[i].trim();
                     if (ln.indexOf('#EXT-X-STREAM-INF') === 0) {
-                        const resMatch = ln.match(/RESOLUTION=(\d+)x(\d+)/i);
-                        const bwMatch = ln.match(/BANDWIDTH=(\d+)/i);
+                        const resMatch = ln.match(/RESOLUTION=([0-9]+)x([0-9]+)/i);
+                        const bwMatch = ln.match(/BANDWIDTH=([0-9]+)/i);
                         const height = resMatch ? parseInt(resMatch[2], 10) : 0;
                         const bw = bwMatch ? parseInt(bwMatch[1], 10) : 0;
                         for (let j = i + 1; j < lines.length; j++) {
@@ -1497,7 +1497,7 @@
             },
             parseFirstFrags: function(mediaText, mediaUrl, limit) {
                 const out = [];
-                const lines = String(mediaText || '').split(/\r?\n/);
+                const lines = String(mediaText || '').split(String.fromCharCode(10)).map(function(s) { return s.replace(String.fromCharCode(13), ''); });
                 for (let i = 0; i < lines.length && out.length < limit; i++) {
                     const ln = lines[i].trim();
                     if (!ln || ln.charAt(0) === '#') continue;

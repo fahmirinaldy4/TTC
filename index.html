@@ -1420,7 +1420,7 @@
                     <button class="btn btn-secondary" onclick="copyCurrentFfmpeg()">Salin FFmpeg</button>
                 </div>
             </div>
-            <div class="hls-note">* Video diputar langsung via Hls.js dengan resolusi adaptif otomatis (1080p/720p). Jika status pemutaran aktif saat video berakhir, episode berikutnya akan diputar otomatis.</div>
+            <div class="hls-note">* Video diputar langsung via Hls.js dengan resolusi adaptif otomatis (1080p/720p). Jika status pemutaran aktif saat video berakhir, episode berikutnya akan diputar otomatis.<span id="preloadBadge" style="margin-left:8px;color:#34d399;font-weight:600;"></span></div>
         </div>
     </div>
 
@@ -1435,12 +1435,345 @@
         let autoplayEnabled = true;
 
         const video = document.getElementById('videoPlayer');
+        const preloadBadge = document.getElementById('preloadBadge');
+
+        // -----------------------------------------------------------------
+        // Seamless Next-Episode Preloader (manifest .m3u8 + 3 segmen .ts
+        // pertama dari episode berikutnya di RAM menjelang akhir episode)
+        // -----------------------------------------------------------------
+        const NEXT_PRELOAD_MAX_FRAGS = 3;
+        const NEXT_PRELOAD_MAX_BYTES = 32 * 1024 * 1024;
+        const nextPreload = {
+            index: -1,
+            streamUrl: '',
+            controller: null,
+            started: false,
+            ready: false,
+            manifests: new Map(),
+            frags: new Map(),
+            totalBytes: 0,
+            reset: function() {
+                if (this.controller) {
+                    try { this.controller.abort(); } catch (e) {}
+                    this.controller = null;
+                }
+                this.index = -1;
+                this.streamUrl = '';
+                this.started = false;
+                this.ready = false;
+                this.manifests.clear();
+                this.frags.clear();
+                this.totalBytes = 0;
+                if (preloadBadge) preloadBadge.textContent = '';
+            },
+            resolveUrl: function(baseUrl, rel) {
+                try { return new URL(rel, baseUrl).toString(); } catch (e) { return rel; }
+            },
+            parseVariants: function(masterText, masterUrl) {
+                const lines = String(masterText || '').split(/\r?\n/);
+                const variants = [];
+                for (let i = 0; i < lines.length; i++) {
+                    const ln = lines[i].trim();
+                    if (ln.indexOf('#EXT-X-STREAM-INF') === 0) {
+                        const resMatch = ln.match(/RESOLUTION=(\d+)x(\d+)/i);
+                        const bwMatch = ln.match(/BANDWIDTH=(\d+)/i);
+                        const height = resMatch ? parseInt(resMatch[2], 10) : 0;
+                        const bw = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+                        for (let j = i + 1; j < lines.length; j++) {
+                            const nxt = lines[j].trim();
+                            if (nxt && nxt.charAt(0) !== '#') {
+                                variants.push({
+                                    url: this.resolveUrl(masterUrl, nxt),
+                                    height: height,
+                                    bw: bw
+                                });
+                                i = j;
+                                break;
+                            }
+                        }
+                    }
+                }
+                return variants;
+            },
+            parseFirstFrags: function(mediaText, mediaUrl, limit) {
+                const out = [];
+                const lines = String(mediaText || '').split(/\r?\n/);
+                for (let i = 0; i < lines.length && out.length < limit; i++) {
+                    const ln = lines[i].trim();
+                    if (!ln || ln.charAt(0) === '#') continue;
+                    out.push(this.resolveUrl(mediaUrl, ln));
+                }
+                return out;
+            },
+            pickTargetVariant: function(variants) {
+                if (!variants.length) return null;
+                let desiredHeight = 0;
+                if (currentHls && currentHls.levels && currentHls.currentLevel >= 0 && currentHls.levels[currentHls.currentLevel]) {
+                    desiredHeight = currentHls.levels[currentHls.currentLevel].height || 0;
+                }
+                if (desiredHeight > 0) {
+                    let best = variants[0];
+                    let bestDiff = Math.abs((best.height || 0) - desiredHeight);
+                    for (let i = 1; i < variants.length; i++) {
+                        const d = Math.abs((variants[i].height || 0) - desiredHeight);
+                        if (d < bestDiff) {
+                            best = variants[i];
+                            bestDiff = d;
+                        }
+                    }
+                    return best;
+                }
+                // Default: varian tertinggi yang tersedia (umumnya dipilih hls.js saat koneksi bagus)
+                const sorted = variants.slice().sort(function(a, b) {
+                    return (b.bw || b.height) - (a.bw || a.height);
+                });
+                return sorted[0];
+            },
+            fetchText: function(url, signal) {
+                return fetch(url, { signal: signal, mode: 'cors', credentials: 'omit' }).then(function(r) {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.text().then(function(txt) {
+                        return { text: txt, finalUrl: r.url || url };
+                    });
+                });
+            },
+            queueFrag: function(url, signal) {
+                const self = this;
+                if (!url || self.frags.has(url) || self.totalBytes >= NEXT_PRELOAD_MAX_BYTES) return null;
+                const entry = {
+                    tStart: performance.now(),
+                    tFirst: 0,
+                    tEnd: 0,
+                    byteLength: 0,
+                    data: null,
+                    finalUrl: url,
+                    failed: false,
+                    promise: null
+                };
+                entry.promise = fetch(url, { signal: signal, mode: 'cors', credentials: 'omit' })
+                    .then(function(r) {
+                        entry.tFirst = performance.now();
+                        if (!r.ok) throw new Error('HTTP ' + r.status);
+                        return r.arrayBuffer().then(function(buf) {
+                            if (self.totalBytes + buf.byteLength > NEXT_PRELOAD_MAX_BYTES && self.frags.size > 0) {
+                                entry.failed = true;
+                                self.frags.delete(url);
+                                return null;
+                            }
+                            self.totalBytes += buf.byteLength;
+                            entry.tEnd = performance.now();
+                            entry.data = buf;
+                            entry.byteLength = buf.byteLength;
+                            entry.finalUrl = r.url || url;
+                            return entry;
+                        });
+                    })
+                    .catch(function() {
+                        entry.failed = true;
+                        self.frags.delete(url);
+                        return null;
+                    });
+                self.frags.set(url, entry);
+                return entry.promise;
+            },
+            start: function(nextIdx) {
+                const self = this;
+                if (nextIdx < 0 || nextIdx >= LECTURES.length) return;
+                if (self.index === nextIdx && self.started) return;
+                const nextLec = LECTURES[nextIdx];
+                const rawUrl = (nextLec && nextLec.m) || '';
+                if (!rawUrl) return;
+
+                self.reset();
+                self.index = nextIdx;
+                self.streamUrl = rawUrl;
+                self.started = true;
+                const myCtrl = new AbortController();
+                self.controller = myCtrl;
+                const nextNum = nextLec.n || (nextIdx + 1);
+                if (preloadBadge) preloadBadge.textContent = '• Preload ep. ' + nextNum + '...';
+
+                self.fetchText(rawUrl, myCtrl.signal)
+                    .then(function(m) {
+                        if (self.controller !== myCtrl || myCtrl.signal.aborted) return null;
+                        self.manifests.set(rawUrl, m.text);
+                        self.manifests.set(m.finalUrl, m.text);
+
+                        const variants = self.parseVariants(m.text, m.finalUrl);
+                        if (!variants.length) {
+                            return { mediaText: m.text, mediaUrl: m.finalUrl };
+                        }
+                        const picked = self.pickTargetVariant(variants);
+                        // Preload seluruh media playlist varian (kecil) & ambil segmen pertama dari varian target
+                        const childPromises = variants.map(function(v) {
+                            return self.fetchText(v.url, myCtrl.signal).then(function(child) {
+                                if (self.controller === myCtrl && !myCtrl.signal.aborted) {
+                                    self.manifests.set(v.url, child.text);
+                                    self.manifests.set(child.finalUrl, child.text);
+                                }
+                                return { v: v, child: child };
+                            }).catch(function() { return null; });
+                        });
+                        return Promise.all(childPromises).then(function(results) {
+                            if (self.controller !== myCtrl || myCtrl.signal.aborted) return null;
+                            const chosen = results.find(function(x) { return x && x.v.url === picked.url; }) || results.find(Boolean);
+                            if (!chosen) return null;
+                            return { mediaText: chosen.child.text, mediaUrl: chosen.child.finalUrl };
+                        });
+                    })
+                    .then(function(media) {
+                        if (!media || self.controller !== myCtrl || myCtrl.signal.aborted) return null;
+                        const fragUrls = self.parseFirstFrags(media.mediaText, media.mediaUrl, NEXT_PRELOAD_MAX_FRAGS);
+                        const ps = fragUrls.map(function(u) { return self.queueFrag(u, myCtrl.signal); }).filter(Boolean);
+                        return Promise.all(ps).then(function() {
+                            if (self.controller === myCtrl && !myCtrl.signal.aborted) {
+                                self.ready = true;
+                                if (preloadBadge) preloadBadge.textContent = '• Episode ' + nextNum + ' siap';
+                            }
+                        });
+                    })
+                    .catch(function() {
+                        if (self.controller === myCtrl && preloadBadge) preloadBadge.textContent = '';
+                    });
+            },
+            takeManifest: function(url) {
+                if (!url) return null;
+                const txt = this.manifests.get(url);
+                if (typeof txt !== 'string') return null;
+                this.manifests.delete(url);
+                return txt;
+            },
+            takeFrag: function(url) {
+                if (!url) return null;
+                const e = this.frags.get(url);
+                if (!e || e.failed) return null;
+                return e;
+            },
+            releaseFrag: function(url) {
+                this.frags.delete(url);
+            }
+        };
+
+        function createPreloadPlaylistLoader(DefaultLoader) {
+            return class SmartPlaylistLoader {
+                constructor(config) {
+                    this._inner = new DefaultLoader(config);
+                    this.stats = this._inner.stats;
+                    this._aborted = false;
+                }
+                destroy() {
+                    this._aborted = true;
+                    if (this._inner) this._inner.destroy();
+                }
+                abort() {
+                    this._aborted = true;
+                    if (this.stats) this.stats.aborted = true;
+                    if (this._inner) this._inner.abort();
+                }
+                load(context, config, callbacks) {
+                    this._aborted = false;
+                    const cached = context && context.url ? nextPreload.takeManifest(context.url) : null;
+                    if (cached === null) {
+                        this._inner.load(context, config, callbacks);
+                        return;
+                    }
+                    const now = performance.now();
+                    const stats = this.stats;
+                    stats.aborted = false;
+                    stats.trequest = now;
+                    stats.tfirst = now;
+                    stats.tload = now;
+                    stats.loaded = cached.length;
+                    stats.total = cached.length;
+                    if (stats.loading) {
+                        stats.loading.start = now;
+                        stats.loading.first = now;
+                        stats.loading.end = now;
+                    }
+                    Promise.resolve().then(() => {
+                        if (this._aborted || stats.aborted) return;
+                        callbacks.onSuccess({ url: context.url, data: cached }, stats, context, null);
+                    });
+                }
+            };
+        }
+
+        function createPreloadFragLoader(DefaultLoader) {
+            return class SmartFragLoader {
+                constructor(config) {
+                    this._inner = new DefaultLoader(config);
+                    this.stats = this._inner.stats;
+                    this._aborted = false;
+                }
+                destroy() {
+                    this._aborted = true;
+                    if (this._inner) this._inner.destroy();
+                }
+                abort() {
+                    this._aborted = true;
+                    if (this.stats) this.stats.aborted = true;
+                    if (this._inner) this._inner.abort();
+                }
+                load(context, config, callbacks) {
+                    this._aborted = false;
+                    const canHit = context && context.responseType === 'arraybuffer' && context.rangeStart === undefined && context.rangeEnd === undefined;
+                    const hit = canHit ? nextPreload.takeFrag(context.url) : null;
+                    if (!hit) {
+                        this._inner.load(context, config, callbacks);
+                        return;
+                    }
+                    const stats = this.stats;
+                    const now = performance.now();
+                    stats.aborted = false;
+                    stats.trequest = hit.tStart || now;
+                    if (stats.loading) stats.loading.start = hit.tStart || now;
+                    hit.promise.then((resolved) => {
+                        nextPreload.releaseFrag(context.url);
+                        if (this._aborted || stats.aborted) return;
+                        if (!resolved || !resolved.data) {
+                            this._inner.load(context, config, callbacks);
+                            return;
+                        }
+                        const tEnd = resolved.tEnd || performance.now();
+                        const tFirst = resolved.tFirst || tEnd;
+                        stats.tfirst = tFirst;
+                        stats.tload = tEnd;
+                        stats.loaded = resolved.byteLength;
+                        stats.total = resolved.byteLength;
+                        if (stats.loading) {
+                            stats.loading.first = tFirst;
+                            stats.loading.end = tEnd;
+                        }
+                        if (typeof callbacks.onProgress === 'function') {
+                            try { callbacks.onProgress(stats, context, resolved.data, null); } catch (e) {}
+                        }
+                        callbacks.onSuccess({ url: resolved.finalUrl || context.url, data: resolved.data }, stats, context, null);
+                    });
+                }
+            };
+        }
+
+        function maybePreloadNextEpisode() {
+            if (!autoplayEnabled || currentIndex + 1 >= LECTURES.length) return;
+            const dur = Number.isFinite(video.duration) ? video.duration : 0;
+            if (!dur || dur <= 0) return;
+            const remaining = dur - (video.currentTime || 0);
+            const threshold = Math.max(20, Math.min(60, dur * 0.25));
+            if (remaining <= threshold) {
+                nextPreload.start(currentIndex + 1);
+            }
+        }
 
         function toggleAutoplay(val) {
             autoplayEnabled = !!val;
             const lbl = document.getElementById('autoplayLabel');
             lbl.classList.toggle('active', autoplayEnabled);
             lbl.querySelector('span').textContent = autoplayEnabled ? 'Auto-Next Episode: ON' : 'Auto-Next Episode: OFF';
+            if (!autoplayEnabled) {
+                nextPreload.reset();
+            } else {
+                maybePreloadNextEpisode();
+            }
         }
 
         video.addEventListener('play', () => {
@@ -1449,6 +1782,10 @@
 
         video.addEventListener('playing', () => {
             isPlayActive = true;
+        });
+
+        video.addEventListener('timeupdate', () => {
+            maybePreloadNextEpisode();
         });
 
         video.addEventListener('pause', () => {
@@ -1481,6 +1818,13 @@
             const thumb = BASE_HREF + 'thumbs/' + COURSE_ID + '-L' + String(num).padStart(2, '0') + '.jpg';
             const streamUrl = lec.m || '';
 
+            // Jika bukan episode yang sedang di-preload, bersihkan cache preload lama
+            if (nextPreload.index !== idx) {
+                nextPreload.reset();
+            } else if (preloadBadge) {
+                preloadBadge.textContent = '';
+            }
+
             document.getElementById('playerPageTitle').textContent = num + ': ' + title + ' — ' + COURSE_TITLE;
             document.getElementById('badgeSku').textContent = sku;
             document.getElementById('badgeEpisode').textContent = 'Kuliah ' + num + ' / ' + LECTURES.length;
@@ -1505,6 +1849,8 @@
                     lowLatencyMode: false,
                     autoStartLoad: true,
                     startFragPrefetch: true,
+                    pLoader: createPreloadPlaylistLoader(Hls.DefaultConfig.loader),
+                    fLoader: createPreloadFragLoader(Hls.DefaultConfig.loader),
                     maxBufferLength: 90,
                     maxMaxBufferLength: 180,
                     maxBufferSize: 120 * 1000 * 1000,
